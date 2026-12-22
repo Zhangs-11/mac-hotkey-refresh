@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mac-hotkey-refresh"
+version = "0.1.0"
+requires-python = ">=3.11"
+description = "Prevent Raycast & macOS menu bar global hotkeys from going stale with an idle-aware launchd refresher (zero dependencies)"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Zhangs-11" }]
+keywords = [
+    "macos",
+    "raycast",
+    "launchd",
+    "hotkey",
+    "shortcuts",
+    "menu-bar",
+    "alfred",
+    "cli",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Utilities",
+]
+
+[project.urls]
+Homepage = "https://github.com/Zhangs-11/mac-hotkey-refresh"
+Repository = "https://github.com/Zhangs-11/mac-hotkey-refresh"
+Issues = "https://github.com/Zhangs-11/mac-hotkey-refresh/issues"
+
+[project.scripts]
+mac-hotkey-refresh = "mac_hotkey_refresh:main"
+
+[tool.setuptools]
+py-modules = ["mac_hotkey_refresh"]
