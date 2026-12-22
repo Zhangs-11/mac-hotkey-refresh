@@ -63,9 +63,12 @@ mac-hotkey-refresh install --app Raycast --app Rectangle --weekday 0 --hour 4 --
 mac-hotkey-refresh install --app Raycast --daily --hour 3 --minute 30
 ```
 
-### 3. 查看状态、手动刷新与卸载
+### 3. 查看状态、一键诊断（SecureInput 检测）、手动刷新与卸载
 
 ```sh
+# 排查快捷键为什么失灵（自动检测是否被 Chrome/密码框等锁住 macOS SecureInput）
+mac-hotkey-refresh doctor
+
 # 查看 LaunchAgent 加载状态、计划时间、目标进程与最近日志
 mac-hotkey-refresh status
 
@@ -87,7 +90,8 @@ mac-hotkey-refresh uninstall
 | `install` | `--min-idle N` | 最小键鼠空闲秒数（默认 `300`） |
 | `run` | `--force` / `--dry-run` / `--json` | 强制跳过空闲检测 / 只读演练 / JSON 输出 |
 | `run` | `--quit-method {sigterm,applescript}` | 退出方式（默认 `sigterm`，后台无弹窗） |
-| `status` | `--json` | 查看 LaunchAgent、PID、空闲秒数与日志 |
+| `status` | `--json` | 查看 LaunchAgent、PID、SecureInput 状态、空闲秒数与日志 |
+| `doctor` | `--app ...` `--json` | 一键诊断快捷键失灵原因（含 macOS `SecureInput` 锁死进程定位） |
 | `uninstall` | `--remove-logs` | 卸载并可选删除 `~/Library/Logs/mac-hotkey-refresh/` |
 
 ## 注意与边界 / Limitations

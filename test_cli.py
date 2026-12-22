@@ -54,6 +54,36 @@ class MacHotkeyRefreshTests(unittest.TestCase):
         self.assertAlmostEqual(tool.parse_hid_idle_seconds(sample), 365.5, places=3)
         self.assertIsNone(tool.parse_hid_idle_seconds("no match here"))
 
+    def test_parse_secure_input_pids_and_doctor(self) -> None:
+        self.assertEqual(
+            tool.parse_secure_input_pids('"kCGSSessionSecureInputPID"=519, "kCGSSessionSecureInputPID" = 519'),
+            [519],
+        )
+        self.assertEqual(tool.parse_secure_input_pids('"kCGSSessionSecureInputPID"=0'), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_path = _make_fake_app(root / "Apps", "Raycast", "com.example.raycast")
+            report = tool.run_doctor(
+                apps=[str(app_path)],
+                launch_agents_dir=root / "LaunchAgents",
+                log_dir=root / "logs",
+                check_launchd=False,
+                secure_owners=[{"pid": 519, "name": "Google Chrome", "command": "/Applications/Google Chrome.app"}],
+            )
+            self.assertTrue(report["secure_input_active"])
+            self.assertFalse(report["healthy"])
+            self.assertTrue(any("Google Chrome (PID 519)" in h for h in report["hints"]))
+
+            clear_report = tool.run_doctor(
+                apps=[str(app_path)],
+                launch_agents_dir=root / "LaunchAgents",
+                log_dir=root / "logs",
+                check_launchd=False,
+                secure_owners=[],
+            )
+            self.assertFalse(clear_report["secure_input_active"])
+
     def test_parse_ps_executables(self) -> None:
         sample = (
             "  1849 /Applications/Raycast.app/Contents/MacOS/Raycast\n"

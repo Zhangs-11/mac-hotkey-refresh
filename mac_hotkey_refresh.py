@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Sequence
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 DEFAULT_LABEL = "io.github.zhangs-11.mac-hotkey-refresh"
 DEFAULT_MIN_IDLE_SECONDS = 300
@@ -92,6 +92,57 @@ def validate_app_query(query: str) -> str:
     if not cleaned or any(ord(ch) < 32 for ch in cleaned):
         raise ValueError(f"Invalid application specifier: {query!r}")
     return cleaned
+
+
+def parse_secure_input_pids(ioreg_output: str) -> list[int]:
+    """Parse active kCGSSessionSecureInputPID values from ioreg output."""
+    pids: set[int] = set()
+    for match in re.finditer(r'"kCGSSessionSecureInputPID"\s*=\s*(\d+)', ioreg_output):
+        pid = int(match.group(1))
+        if pid > 0:
+            pids.add(pid)
+    return sorted(pids)
+
+
+def get_secure_input_owners() -> list[dict[str, object]]:
+    """Return processes currently holding macOS Secure Event Input (which blocks all global hotkeys)."""
+    if platform.system() != "Darwin" or not shutil.which("ioreg"):
+        return []
+    try:
+        proc = subprocess.run(
+            ["ioreg", "-n", "Root", "-d", "1", "-w", "0"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return []
+    if proc.returncode != 0:
+        return []
+
+    owners: list[dict[str, object]] = []
+    for pid in parse_secure_input_pids(proc.stdout):
+        comm = ""
+        try:
+            ps_proc = subprocess.run(
+                ["ps", "-o", "comm=", "-p", str(pid)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=3,
+                check=False,
+            )
+            if ps_proc.returncode == 0:
+                comm = ps_proc.stdout.strip()
+        except (subprocess.SubprocessError, OSError):
+            pass
+        name = Path(comm).name if comm else f"PID {pid}"
+        owners.append({"pid": pid, "name": name, "command": comm})
+    return owners
 
 
 def parse_hid_idle_seconds(ioreg_output: str) -> float | None:
@@ -709,6 +760,7 @@ def inspect_status(
         recent_logs = log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-5:]
 
     idle = get_system_idle_seconds()
+    secure_owners = get_secure_input_owners()
     return {
         "label": label,
         "installed": installed,
@@ -716,9 +768,78 @@ def inspect_status(
         "plist_path": str(plist_path),
         "schedule": schedule,
         "idle_seconds": round(idle, 1) if idle is not None else None,
+        "secure_input_active": bool(secure_owners),
+        "secure_input_owners": secure_owners,
         "apps": configured_apps,
         "log_file": str(log_file),
         "recent_logs": recent_logs,
+    }
+
+
+def run_doctor(
+    *,
+    apps: Sequence[str] | None = None,
+    label: str = DEFAULT_LABEL,
+    launch_agents_dir: Path | None = None,
+    log_dir: Path | None = None,
+    check_launchd: bool = True,
+    secure_owners: list[dict[str, object]] | None = None,
+) -> dict[str, object]:
+    """Diagnose why macOS global hotkeys (Raycast, AGYClipboard, etc.) stopped responding."""
+    status = inspect_status(
+        label=label,
+        launch_agents_dir=launch_agents_dir,
+        log_dir=log_dir,
+        check_launchd=check_launchd,
+    )
+    owners = list(status["secure_input_owners"]) if secure_owners is None else list(secure_owners)  # type: ignore[arg-type]
+    status["secure_input_active"] = bool(owners)
+    status["secure_input_owners"] = owners
+
+    checked_apps: list[dict[str, object]] = list(status["apps"])  # type: ignore[arg-type]
+    if apps:
+        checked_apps = []
+        for query in apps:
+            try:
+                target = resolve_app(query)
+                pids = find_running_pids(target.executable_path)
+                checked_apps.append(
+                    {
+                        "name": target.name,
+                        "bundle_id": target.bundle_id,
+                        "app_path": str(target.app_path),
+                        "running": bool(pids),
+                        "pids": pids,
+                    }
+                )
+            except (ValueError, RuntimeError) as exc:
+                checked_apps.append({"query": query, "error": str(exc)})
+        status["apps"] = checked_apps
+
+    hints: list[str] = []
+    if owners:
+        names = ", ".join(f"{o['name']} (PID {o['pid']})" for o in owners)
+        hints.append(
+            f"macOS SecureInput is currently LOCKED by {names}. "
+            "While SecureInput is active, macOS blocks ALL global hotkeys and CGEventTap listeners. "
+            "Switch out of any password field in that app, or quit and reopen it to release SecureInput."
+        )
+    for app in checked_apps:
+        if "error" in app:
+            hints.append(f"Target app {app['query']!r} could not be resolved: {app['error']}")
+        elif not app.get("running"):
+            hints.append(f"{app['name']} is not currently running.")
+    if not status["installed"]:
+        hints.append(
+            "Periodic refresher LaunchAgent is not installed. Run `mac-hotkey-refresh install --app Raycast` to set up weekly idle refreshes."
+        )
+    elif check_launchd and platform.system() == "Darwin" and not status["loaded"]:
+        hints.append("LaunchAgent plist exists but is not loaded in launchctl. Re-run `mac-hotkey-refresh install`.")
+
+    return {
+        **status,
+        "healthy": not owners and all(not a.get("error") and a.get("running", False) for a in checked_apps),
+        "hints": hints,
     }
 
 
@@ -821,12 +942,28 @@ def build_parser() -> argparse.ArgumentParser:
     uninst_p.add_argument("--no-launchctl", action="store_true", help="Skip launchctl bootout")
     uninst_p.add_argument("--json", action="store_true", help="Emit JSON output")
 
-    stat_p = sub.add_parser("status", help="Show LaunchAgent, target app, and idle status")
+    stat_p = sub.add_parser("status", help="Show LaunchAgent, target app, SecureInput, and idle status")
     stat_p.add_argument("--label", default=DEFAULT_LABEL, help=f"launchd label (default: {DEFAULT_LABEL})")
     stat_p.add_argument("--launch-agents-dir", type=Path, default=None, help=argparse.SUPPRESS)
     stat_p.add_argument("--log-dir", type=Path, default=None, help=argparse.SUPPRESS)
     stat_p.add_argument("--no-launchctl", action="store_true", help="Skip launchctl print check")
     stat_p.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    doc_p = sub.add_parser(
+        "doctor",
+        help="Diagnose why global hotkeys stopped working (checks macOS SecureInput lock & app state)",
+    )
+    doc_p.add_argument(
+        "--app",
+        action="append",
+        default=[],
+        help="App to inspect (repeatable; defaults to apps configured in LaunchAgent)",
+    )
+    doc_p.add_argument("--label", default=DEFAULT_LABEL, help=f"launchd label (default: {DEFAULT_LABEL})")
+    doc_p.add_argument("--launch-agents-dir", type=Path, default=None, help=argparse.SUPPRESS)
+    doc_p.add_argument("--log-dir", type=Path, default=None, help=argparse.SUPPRESS)
+    doc_p.add_argument("--no-launchctl", action="store_true", help="Skip launchctl print check")
+    doc_p.add_argument("--json", action="store_true", help="Emit JSON output")
 
     return parser
 
@@ -926,6 +1063,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(f"  Schedule:  {info['schedule']}")
                 if info["idle_seconds"] is not None:
                     print(f"  HID Idle:  {info['idle_seconds']}s")
+                if info["secure_input_active"]:
+                    owners = ", ".join(
+                        f"{o['name']} (PID {o['pid']})"
+                        for o in info["secure_input_owners"]  # type: ignore[union-attr]
+                    )
+                    print(f"  SecureIn:  LOCKED by {owners} (blocks ALL global hotkeys!)")
+                else:
+                    print("  SecureIn:  clear")
                 if info["apps"]:
                     print("  Apps:")
                     for item in info["apps"]:  # type: ignore[union-attr]
@@ -939,6 +1084,49 @@ def main(argv: Sequence[str] | None = None) -> int:
                     for line in info["recent_logs"]:  # type: ignore[union-attr]
                         print(f"    {line}")
             return 0
+
+        if args.command == "doctor":
+            info = run_doctor(
+                apps=args.app or None,
+                label=args.label,
+                launch_agents_dir=args.launch_agents_dir,
+                log_dir=args.log_dir,
+                check_launchd=not args.no_launchctl,
+            )
+            if args.json:
+                print(json.dumps(info, ensure_ascii=False, indent=2))
+            else:
+                print(f"mac-hotkey-refresh doctor ({info['label']})")
+                if info["secure_input_active"]:
+                    owners = ", ".join(
+                        f"{o['name']} (PID {o['pid']})"
+                        for o in info["secure_input_owners"]  # type: ignore[union-attr]
+                    )
+                    print(f"  [WARN] SecureInput: LOCKED by {owners}")
+                else:
+                    print("  [OK]   SecureInput: clear")
+                print(
+                    f"  [{'OK' if info['loaded'] else '--'}]   LaunchAgent: "
+                    f"installed={'yes' if info['installed'] else 'no'}, "
+                    f"loaded={'yes' if info['loaded'] else 'no'}"
+                    + (f" ({info['schedule']})" if info["schedule"] else "")
+                )
+                for item in info["apps"]:  # type: ignore[union-attr]
+                    if "error" in item:
+                        print(f"  [WARN] App {item['query']}: {item['error']}")
+                    elif item["running"]:
+                        print(f"  [OK]   App {item['name']}: running (PIDs: {item['pids']})")
+                    else:
+                        print(f"  [WARN] App {item['name']}: stopped")
+                if info["hints"]:
+                    print("")
+                    print("Actionable hints:")
+                    for hint in info["hints"]:  # type: ignore[union-attr]
+                        print(f"  - {hint}")
+                else:
+                    print("")
+                    print("No hotkey blockers detected.")
+            return 1 if info["secure_input_active"] else 0
 
         parser.error(f"Unknown command: {args.command}")
     except (ValueError, RuntimeError, OSError) as exc:
