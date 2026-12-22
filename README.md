@@ -94,6 +94,25 @@ mac-hotkey-refresh uninstall
 | `doctor` | `--app ...` `--json` | 一键诊断快捷键失灵原因（含 macOS `SecureInput` 锁死进程定位） |
 | `uninstall` | `--remove-logs` | 卸载并可选删除 `~/Library/Logs/mac-hotkey-refresh/` |
 
+## 常见根因：为什么 Raycast 和所有全局快捷键会突然一起失灵？ / Common Causes
+
+除了应用跑太久热键句柄掉注册外，macOS 上还有另一个高频元凶：**「安全键盘输入（SecureInput）」泄漏**（最常见于长期不重启的 **Google Chrome** / Edge / Brave、密码管理器或终端的 Secure Keyboard Entry）：
+
+- 当 Chrome 某个网页的密码框或登录插件触发 `EnableSecureEventInput()` 却忘记释放时，macOS 内核会**屏蔽全系统的所有全局快捷键和 `CGEventTap` 监听**（Raycast `Option+V`、Alfred、剪贴板工具全部同时失灵），而且只有锁住它的进程自己退出或释放才能解锁。
+- 直接运行 `mac-hotkey-refresh doctor`，10ms 内即可定位锁死进程并给出无损修复方案：
+
+```text
+mac-hotkey-refresh doctor (io.github.zhangs-11.mac-hotkey-refresh)
+  [WARN] SecureInput: LOCKED by Google Chrome (PID 519)
+  [OK]   LaunchAgent: installed=yes, loaded=yes (Every Sunday at 04:00)
+  [OK]   App Raycast: running (PIDs: [4792])
+
+Actionable hints:
+  - macOS SecureInput is LOCKED by Google Chrome (PID 519) — a known Chromium/macOS leak after password fields or autofill. All global hotkeys (Raycast, Alfred, CGEventTap) are blocked until Google Chrome releases it. Open a new tab and visit `chrome://restart` to restart the browser while preserving all open tabs, or switch out of the password tab.
+```
+
+> **无损重启 Chrome 技巧**：在 Chrome 地址栏输入 `chrome://restart` 回车，即使未勾选「启动时恢复上次页面」，Chrome 也会自动重启并**完整保留所有已开标签页**，瞬间释放 `SecureInput` 锁。
+
 ## 注意与边界 / Limitations
 
 - **适用对象**：推荐用于 Raycast、Alfred、Maccy、Rectangle 等无未保存文档的菜单栏/快捷键工具；**请勿对编辑器、浏览器等含未保存内容的应用使用定时重启**。
@@ -110,7 +129,7 @@ python3 -m unittest discover -v
 
 ## 搜索关键词 / Search Keywords
 
-Raycast hotkey stopped working macOS, Raycast Option+V clipboard history not opening, macOS global shortcut stops working after sleep, auto restart Raycast launchd, macOS menu bar app hotkey refresh, Raycast 快捷键失效, macOS 剪贴板快捷键唤不出, 定时静默重启 Raycast
+Raycast hotkey stopped working macOS, Raycast Option+V clipboard history not opening, Chrome SecureInput blocks Raycast global hotkeys, kCGSSessionSecureInputPID macOS fix, chrome://restart SecureInput, macOS global shortcut stops working after sleep, auto restart Raycast launchd, macOS menu bar app hotkey refresh, Raycast 快捷键失效, Chrome 锁死安全输入, macOS 剪贴板快捷键唤不出, 定时静默重启 Raycast
 
 ## License
 

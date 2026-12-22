@@ -73,7 +73,16 @@ class MacHotkeyRefreshTests(unittest.TestCase):
             )
             self.assertTrue(report["secure_input_active"])
             self.assertFalse(report["healthy"])
-            self.assertTrue(any("Google Chrome (PID 519)" in h for h in report["hints"]))
+            self.assertTrue(any("Google Chrome (PID 519)" in h and "chrome://restart" in h for h in report["hints"]))
+
+            term_hint = tool.secure_input_fix_hint("iTerm2", 777)
+            self.assertIn("Secure Keyboard Entry", term_hint)
+            edge_hint = tool.secure_input_fix_hint("Microsoft Edge", 888)
+            self.assertIn("edge://restart", edge_hint)
+            login_hint = tool.secure_input_fix_hint("loginwindow", 123)
+            self.assertIn("Control+Command+Q", login_hint)
+            generic_hint = tool.secure_input_fix_hint("1Password", 999)
+            self.assertIn("1Password (PID 999)", generic_hint)
 
             clear_report = tool.run_doctor(
                 apps=[str(app_path)],

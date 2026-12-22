@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Sequence
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 DEFAULT_LABEL = "io.github.zhangs-11.mac-hotkey-refresh"
 DEFAULT_MIN_IDLE_SECONDS = 300
@@ -776,6 +776,42 @@ def inspect_status(
     }
 
 
+def secure_input_fix_hint(name: str, pid: int) -> str:
+    """Return tailored, non-destructive recovery advice for the app holding macOS SecureInput."""
+    lowered = name.lower()
+    chromium_restart_urls = {
+        "google chrome": "chrome://restart",
+        "chromium": "chrome://restart",
+        "brave browser": "brave://restart",
+        "microsoft edge": "edge://restart",
+        "vivaldi": "vivaldi://restart",
+    }
+    for browser, restart_url in chromium_restart_urls.items():
+        if browser in lowered:
+            return (
+                f"macOS SecureInput is LOCKED by {name} (PID {pid}) — a known Chromium/macOS leak "
+                "after password fields or autofill. All global hotkeys (Raycast, Alfred, CGEventTap) "
+                f"are blocked until {name} releases it. Open a new tab and visit `{restart_url}` "
+                "to restart the browser while preserving all open tabs, or switch out of the password tab."
+            )
+    if "terminal" in lowered or "iterm" in lowered:
+        return (
+            f"macOS SecureInput is LOCKED by {name} (PID {pid}). "
+            "Disable 'Secure Keyboard Entry' in the app's menu bar (or close the active password prompt) "
+            "to restore global hotkeys."
+        )
+    if "loginwindow" in lowered:
+        return (
+            f"macOS SecureInput is LOCKED by {name} (PID {pid}). "
+            "Briefly lock the screen (Control+Command+Q) and unlock it again to clear the lock."
+        )
+    return (
+        f"macOS SecureInput is LOCKED by {name} (PID {pid}). "
+        "While SecureInput is active, macOS blocks ALL global hotkeys and CGEventTap listeners. "
+        f"Switch out of any password field in {name}, or quit and reopen it to release SecureInput."
+    )
+
+
 def run_doctor(
     *,
     apps: Sequence[str] | None = None,
@@ -818,12 +854,8 @@ def run_doctor(
 
     hints: list[str] = []
     if owners:
-        names = ", ".join(f"{o['name']} (PID {o['pid']})" for o in owners)
-        hints.append(
-            f"macOS SecureInput is currently LOCKED by {names}. "
-            "While SecureInput is active, macOS blocks ALL global hotkeys and CGEventTap listeners. "
-            "Switch out of any password field in that app, or quit and reopen it to release SecureInput."
-        )
+        for owner in owners:
+            hints.append(secure_input_fix_hint(str(owner["name"]), int(owner["pid"])))  # type: ignore[arg-type]
     for app in checked_apps:
         if "error" in app:
             hints.append(f"Target app {app['query']!r} could not be resolved: {app['error']}")
