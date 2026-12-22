@@ -42,7 +42,7 @@ class MacHotkeyRefreshTests(unittest.TestCase):
     def test_help_and_version(self) -> None:
         hlp = _run_cli("--help")
         self.assertEqual(hlp.returncode, 0)
-        for cmd in ("run", "install", "uninstall", "status"):
+        for cmd in ("run", "install", "uninstall", "status", "doctor", "unlock"):
             self.assertIn(cmd, hlp.stdout)
 
         ver = _run_cli("--version")
@@ -331,6 +331,157 @@ class MacHotkeyRefreshTests(unittest.TestCase):
                     min_idle_seconds=300,
                     log_dir=logs,
                 )
+
+    def test_extract_app_bundle_and_classify_owners(self) -> None:
+        self.assertEqual(
+            tool.extract_app_bundle_path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            Path("/Applications/Google Chrome.app"),
+        )
+        self.assertIsNone(tool.extract_app_bundle_path("/System/Library/CoreServices/loginwindow"))
+
+        chrome = tool.classify_secure_input_owner(
+            "Google Chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+        )
+        self.assertEqual(chrome["category"], "chromium")
+        self.assertEqual(chrome["restart_url"], "chrome://restart")
+        self.assertEqual(chrome["bundle_path"], "/Applications/Google Chrome.app")
+
+        safari = tool.classify_secure_input_owner("Safari", "/Applications/Safari.app/Contents/MacOS/Safari")
+        self.assertEqual(safari["category"], "browser_manual")
+
+        iterm = tool.classify_secure_input_owner("iTerm2", "/Applications/iTerm.app/Contents/MacOS/iTerm2")
+        self.assertEqual(iterm["category"], "terminal")
+
+        loginw = tool.classify_secure_input_owner("loginwindow", "/System/Library/CoreServices/loginwindow")
+        self.assertEqual(loginw["category"], "system")
+
+        onepass = tool.classify_secure_input_owner("1Password", "/Applications/1Password.app/Contents/MacOS/1Password")
+        self.assertEqual(onepass["category"], "app")
+
+    def test_unlock_secure_input_all_scenarios(self) -> None:
+        # 1. Already clear -> no-op
+        clear_res = tool.unlock_secure_input(owners_fn=lambda: [])
+        self.assertEqual(clear_res["status"], "already_clear")
+        self.assertTrue(clear_res["unlocked"])
+
+        chrome_owner = {
+            "pid": 519,
+            "name": "Google Chrome",
+            "command": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        }
+
+        # 2. Chromium with Incognito window open -> refused by default
+        blocked = tool.unlock_secure_input(
+            owners_fn=lambda: [chrome_owner],
+            probe_incognito_fn=lambda _: (True, None),
+        )
+        self.assertEqual(blocked["status"], "manual_required")
+        self.assertFalse(blocked["unlocked"])
+        self.assertEqual(blocked["results"][0]["reason"], "incognito_windows_open")
+
+        # 3. Chromium dry-run -> read-only preview, no quit/relaunch
+        called = []
+        dry = tool.unlock_secure_input(
+            dry_run=True,
+            owners_fn=lambda: [chrome_owner],
+            probe_incognito_fn=lambda _: (False, None),
+            quit_applescript_fn=lambda _: called.append("quit") or (True, ""),
+            relaunch_fn=lambda *a, **k: called.append("relaunch"),
+        )
+        self.assertEqual(dry["status"], "dry_run")
+        self.assertEqual(dry["results"][0]["action"], "would_restart_restore_session")
+        self.assertEqual(called, [])
+
+        # 4. Chromium Automation permission denied (-1743) -> graceful fallback, never force-kills
+        denied = tool.unlock_secure_input(
+            owners_fn=lambda: [chrome_owner],
+            probe_incognito_fn=lambda _: (None, "Not authorized (-1743)"),
+            quit_applescript_fn=lambda _: (False, "Not authorized (-1743)"),
+            relaunch_fn=lambda *a, **k: called.append("should_not_run"),
+        )
+        self.assertEqual(denied["status"], "manual_required")
+        self.assertEqual(denied["results"][0]["reason"], "applescript_quit_failed")
+        self.assertIn("chrome://restart", denied["results"][0]["message"])
+        self.assertEqual(called, [])
+
+        # 5. Chromium quit timeout (e.g. unsaved form prompt) -> aborts cleanly without relaunch
+        clock = [0.0]
+
+        def advance_clock() -> float:
+            clock[0] += 5.0
+            return clock[0]
+
+        aborted = tool.unlock_secure_input(
+            quit_timeout=8.0,
+            owners_fn=lambda: [chrome_owner],
+            probe_incognito_fn=lambda _: (False, None),
+            quit_applescript_fn=lambda _: (True, ""),
+            pid_alive_fn=lambda _: True,
+            relaunch_fn=lambda *a, **k: called.append("should_not_relaunch"),
+            sleep_fn=lambda _: None,
+            monotonic_fn=advance_clock,
+        )
+        self.assertEqual(aborted["results"][0]["action"], "aborted")
+        self.assertEqual(aborted["results"][0]["reason"], "quit_timeout")
+        self.assertEqual(called, [])
+
+        # 6. Chromium full happy path (including --allow-incognito) -> quit + --restore-last-session + verify clear
+        owner_seq = iter([[chrome_owner], []])
+        alive_seq = iter([True, False, False])
+        events = []
+        ok = tool.unlock_secure_input(
+            allow_incognito=True,
+            owners_fn=lambda: next(owner_seq),
+            probe_incognito_fn=lambda _: (True, None),
+            quit_applescript_fn=lambda app: (events.append(("quit", app)) or True, ""),
+            pid_alive_fn=lambda _: next(alive_seq),
+            relaunch_fn=lambda app_ref, extra_args=(), background=True: events.append(
+                ("relaunch", app_ref, tuple(extra_args), background)
+            ),
+            sleep_fn=lambda _: None,
+        )
+        self.assertTrue(ok["unlocked"])
+        self.assertEqual(ok["status"], "unlocked")
+        self.assertEqual(
+            events,
+            [
+                ("quit", "Google Chrome"),
+                ("relaunch", "/Applications/Google Chrome.app", ("--restore-last-session",), True),
+            ],
+        )
+
+        # 7. Terminal & loginwindow & Safari -> never auto-killed
+        for owner, expected_reason in (
+            ({"pid": 701, "name": "iTerm2", "command": "/Applications/iTerm.app/Contents/MacOS/iTerm2"}, "unsafe_to_kill_terminal"),
+            ({"pid": 120, "name": "loginwindow", "command": "/System/Library/CoreServices/loginwindow"}, "system_lock_requires_screen_lock"),
+            ({"pid": 801, "name": "Safari", "command": "/Applications/Safari.app/Contents/MacOS/Safari"}, "manual_browser_restore_recommended"),
+        ):
+            res = tool.unlock_secure_input(owners_fn=lambda o=owner: [o])
+            self.assertFalse(res["unlocked"])
+            self.assertEqual(res["results"][0]["action"], "manual_required")
+            self.assertEqual(res["results"][0]["reason"], expected_reason)
+
+        # 8. Regular app (1Password): requires --restart-app opt-in, then restarts cleanly
+        onepass = {"pid": 909, "name": "1Password", "command": "/Applications/1Password.app/Contents/MacOS/1Password"}
+        no_opt = tool.unlock_secure_input(owners_fn=lambda: [onepass], restart_app=False)
+        self.assertEqual(no_opt["results"][0]["reason"], "restart_app_opt_in_required")
+
+        owner_seq2 = iter([[onepass], []])
+        alive_seq2 = iter([False, False])
+        app_events = []
+        with_opt = tool.unlock_secure_input(
+            owners_fn=lambda: next(owner_seq2),
+            restart_app=True,
+            quit_applescript_fn=lambda app: (app_events.append(("quit", app)) or True, ""),
+            pid_alive_fn=lambda _: next(alive_seq2),
+            relaunch_fn=lambda app_ref, extra_args=(), background=True: app_events.append(("relaunch", app_ref)),
+            sleep_fn=lambda _: None,
+        )
+        self.assertTrue(with_opt["unlocked"])
+        self.assertEqual(app_events, [("quit", "1Password"), ("relaunch", "/Applications/1Password.app")])
+
+    def test_select_launchd_python_passthrough(self) -> None:
+        self.assertEqual(tool.select_launchd_python("/usr/bin/python3"), "/usr/bin/python3")
 
 
 if __name__ == "__main__":

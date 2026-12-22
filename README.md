@@ -17,7 +17,7 @@ macOS 的 `launchd` 在笔记本合盖休眠期间错过凌晨 4 点任务后，
 
 ## 安装 / Installation
 
-需要 macOS 与 Python 3.11+（零外部依赖，仅使用标准库）。
+需要 macOS 与 Python 3.9+（零外部依赖，仅使用标准库，兼容系统自带 `/usr/bin/python3` 及 Homebrew Python）。
 
 ```sh
 # 方式一：pipx
@@ -63,16 +63,22 @@ mac-hotkey-refresh install --app Raycast --app Rectangle --weekday 0 --hour 4 --
 mac-hotkey-refresh install --app Raycast --daily --hour 3 --minute 30
 ```
 
-### 3. 查看状态、一键诊断（SecureInput 检测）、手动刷新与卸载
+### 3. 查看状态、一键诊断与解锁 SecureInput、手动刷新与卸载
 
 ```sh
-# 排查快捷键为什么失灵（自动检测是否被 Chrome/密码框等锁住 macOS SecureInput）
+# 排查快捷键为什么失灵（自动检测是否被 Chrome/密码框/终端等锁住 macOS SecureInput）
 mac-hotkey-refresh doctor
+
+# 先演练查看解锁方案（严格只读，不触碰任何进程）
+mac-hotkey-refresh unlock --dry-run
+
+# 一键安全解除 SecureInput 锁（例如 Chrome 泄漏时：先检查无痕窗口，优雅退出 + --restore-last-session 无损恢复标签页 + 验证解锁）
+mac-hotkey-refresh unlock
 
 # 查看 LaunchAgent 加载状态、计划时间、目标进程与最近日志
 mac-hotkey-refresh status
 
-# 快捷键突然失灵时，手动立刻刷新一次（--force 跳过空闲检测）
+# 快捷键突然失灵时，手动立刻刷新一次（--force 跳过空闲检测；若同时被 SecureInput 锁住会自动告警）
 mac-hotkey-refresh run --app Raycast --force
 
 # 卸载 LaunchAgent（加 --remove-logs 同时清理日志）
@@ -92,7 +98,22 @@ mac-hotkey-refresh uninstall
 | `run` | `--quit-method {sigterm,applescript}` | 退出方式（默认 `sigterm`，后台无弹窗） |
 | `status` | `--json` | 查看 LaunchAgent、PID、SecureInput 状态、空闲秒数与日志 |
 | `doctor` | `--app ...` `--json` | 一键诊断快捷键失灵原因（含 macOS `SecureInput` 锁死进程定位） |
+| `unlock` | `--dry-run` `--allow-incognito` `--restart-app` `--json` | 按锁死进程类型安全解除 `SecureInput`（保护标签页/无痕窗口/终端会话）并复核解锁结果 |
 | `uninstall` | `--remove-logs` | 卸载并可选删除 `~/Library/Logs/mac-hotkey-refresh/` |
+
+## 多场景兼容性设计 / How Different User Scenarios Are Handled
+
+| 用户场景 | 触发机制 | 工具策略与安全边界 |
+| --- | --- | --- |
+| **Raycast / Alfred / Maccy / Rectangle 跑久热键失灵** | 每周/每日 `launchd` 后台定时刷新 | 检测 `HIDIdleTime >= 300s` 才执行，跳过手动关闭的应用；`SIGTERM` + `open -g -a` 静默后台拉起，不抢焦点、不弹权限框；支持 `/Applications`、`~/Applications`、`/Applications/Setapp` 及 Bundle ID |
+| **笔记本合盖休眠后次日开盖补跑** | `launchd` 补跑 `StartCalendarInterval` | 开盖即开始操作时 `HIDIdleTime < 300s`，直接安全跳过不打断工作 |
+| **Homebrew 升级 Python 小版本** | `install` 写入 plist | 优先绑定稳定软链（如 `/opt/homebrew/bin/python3`）而非带版本号的 Cellar 路径，并兼容系统自带 Python 3.9+ |
+| **Chrome / Edge / Brave / Vivaldi 泄漏 `SecureInput`** | 按需运行 `mac-hotkey-refresh unlock` | ① 先通过 AppleScript 检测是否存在无痕窗口（有则默认拦截防丢无痕页，可用 `--allow-incognito` 覆盖）；② 发送优雅 AppleEvent `quit`（避免 `SIGTERM` 触发异常崩溃提示，且尊重网页未保存确认框；超时则中止绝不强杀）；③ 用 `--restore-last-session` 重启，即使未开启「启动时恢复上次页面」也恢复普通标签页；④ 轮询 `ioreg` 复核 `SecureInput` 已清空；若无 Automation 权限则优雅降级提示 `chrome://restart` |
+| **Safari / Firefox / Arc 锁住 `SecureInput`** | `doctor` / `unlock` | 默认不强行退出浏览器，给出对应浏览器无损恢复指引 |
+| **Terminal / iTerm2 / Warp / Kitty / Ghostty 锁住** | `doctor` / `unlock` | **绝不强杀终端**（防止中断正在运行的构建/SSH 会话），提示关闭菜单栏 `Secure Keyboard Entry` 或退出密码提示 |
+| **`loginwindow` 锁住 `SecureInput`** | `doctor` / `unlock` | **绝不终止系统进程**，提示按 `Control+Command+Q` 锁屏再解锁 |
+| **1Password / Bitwarden 等应用锁住** | `doctor` / `unlock --restart-app` | 默认提示切出密码框；加 `--restart-app` 可优雅重启并验证解锁 |
+| **后台定时任务是否自动重启浏览器？** | — | **明确不做**。浏览器常有未保存表单、下载、视频会议或无痕页，只允许用户显式按需运行 `unlock` |
 
 ## 常见根因：为什么 Raycast 和所有全局快捷键会突然一起失灵？ / Common Causes
 

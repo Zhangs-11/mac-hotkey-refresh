@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mac-hotkey-refresh"
-version = "0.2.1"
-requires-python = ">=3.11"
+version = "0.3.0"
+requires-python = ">=3.9"
 description = "Prevent Raycast & macOS menu bar global hotkeys from going stale with an idle-aware launchd refresher (zero dependencies)"
 readme = "README.md"
 license = { text = "MIT" }
@@ -28,6 +28,8 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Operating System :: MacOS",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",

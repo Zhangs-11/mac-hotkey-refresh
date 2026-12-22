@@ -20,12 +20,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Sequence
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 DEFAULT_LABEL = "io.github.zhangs-11.mac-hotkey-refresh"
 DEFAULT_MIN_IDLE_SECONDS = 300
 DEFAULT_QUIT_TIMEOUT = 8.0
+DEFAULT_BROWSER_QUIT_TIMEOUT = 15.0
 DEFAULT_LAUNCH_WAIT = 5.0
+DEFAULT_UNLOCK_VERIFY_WAIT = 6.0
 DEFAULT_WEEKDAY = 0  # Sunday (launchd: 0 or 7 = Sunday, 1 = Monday .. 6 = Saturday)
 DEFAULT_HOUR = 4
 DEFAULT_MINUTE = 0
@@ -249,8 +251,23 @@ def default_app_search_dirs() -> list[Path]:
     return [
         Path("/Applications"),
         Path.home() / "Applications",
+        Path("/Applications/Setapp"),
         Path("/System/Applications"),
     ]
+
+
+def select_launchd_python(current_executable: str | None = None) -> str:
+    """Prefer stable unversioned Homebrew python3 symlinks so minor upgrades do not break launchd."""
+    exe = current_executable or sys.executable
+    if exe.startswith(("/opt/homebrew/opt/python@", "/opt/homebrew/Cellar/python@")):
+        stable = Path("/opt/homebrew/bin/python3")
+        if stable.is_file() and os.access(stable, os.X_OK):
+            return str(stable)
+    if exe.startswith(("/usr/local/opt/python@", "/usr/local/Cellar/python@")):
+        stable = Path("/usr/local/bin/python3")
+        if stable.is_file() and os.access(stable, os.X_OK):
+            return str(stable)
+    return exe
 
 
 def resolve_app(query: str, search_dirs: Sequence[Path] | None = None) -> AppTarget:
@@ -554,7 +571,7 @@ def install_agent(
 
     plist_data = build_launchd_plist(
         label=label,
-        python_executable=sys.executable,
+        python_executable=select_launchd_python(sys.executable),
         script_path=installed_script,
         apps=stored_apps,
         min_idle_seconds=min_idle_seconds,
@@ -776,40 +793,494 @@ def inspect_status(
     }
 
 
-def secure_input_fix_hint(name: str, pid: int) -> str:
-    """Return tailored, non-destructive recovery advice for the app holding macOS SecureInput."""
-    lowered = name.lower()
-    chromium_restart_urls = {
-        "google chrome": "chrome://restart",
-        "chromium": "chrome://restart",
-        "brave browser": "brave://restart",
-        "microsoft edge": "edge://restart",
-        "vivaldi": "vivaldi://restart",
+CHROMIUM_BROWSERS: tuple[tuple[str, str, bool], ...] = (
+    ("google chrome canary", "chrome://restart", True),
+    ("google chrome beta", "chrome://restart", True),
+    ("google chrome dev", "chrome://restart", True),
+    ("google chrome", "chrome://restart", True),
+    ("chromium", "chrome://restart", True),
+    ("brave browser", "brave://restart", True),
+    ("microsoft edge", "edge://restart", True),
+    ("vivaldi", "vivaldi://restart", True),
+    ("opera", "opera://restart", False),
+)
+MANUAL_BROWSERS: tuple[str, ...] = ("safari", "firefox", "arc", "zen browser", "zen")
+TERMINAL_APPS: tuple[str, ...] = (
+    "terminal",
+    "iterm",
+    "iterm2",
+    "warp",
+    "kitty",
+    "ghostty",
+    "wezterm",
+    "alacritty",
+    "hyper",
+    "tabby",
+)
+SYSTEM_SECURE_APPS: tuple[str, ...] = ("loginwindow", "securityagent", "screensaverengine")
+
+
+def extract_app_bundle_path(command: str) -> Path | None:
+    """Extract the enclosing .app bundle path from a macOS executable command path."""
+    if not command:
+        return None
+    path = Path(command)
+    for candidate in (path, *path.parents):
+        if candidate.suffix == ".app":
+            return candidate
+    return None
+
+
+def classify_secure_input_owner(name: str, command: str = "") -> dict[str, object]:
+    """Classify a process holding macOS SecureInput to determine safe recovery options."""
+    bundle_path = extract_app_bundle_path(command)
+    display_name = bundle_path.stem if bundle_path is not None else name
+    lowered = f"{display_name} {name}".lower()
+
+    for browser_key, restart_url, supports_incognito in CHROMIUM_BROWSERS:
+        if browser_key in lowered:
+            return {
+                "category": "chromium",
+                "display_name": display_name,
+                "bundle_path": str(bundle_path) if bundle_path else None,
+                "restart_url": restart_url,
+                "supports_restore_last_session": True,
+                "supports_incognito_check": supports_incognito,
+            }
+
+    for browser_key in MANUAL_BROWSERS:
+        if browser_key in lowered:
+            return {
+                "category": "browser_manual",
+                "display_name": display_name,
+                "bundle_path": str(bundle_path) if bundle_path else None,
+                "restart_url": None,
+                "supports_restore_last_session": False,
+                "supports_incognito_check": False,
+            }
+
+    for term_key in TERMINAL_APPS:
+        if term_key in lowered:
+            return {
+                "category": "terminal",
+                "display_name": display_name,
+                "bundle_path": str(bundle_path) if bundle_path else None,
+                "restart_url": None,
+                "supports_restore_last_session": False,
+                "supports_incognito_check": False,
+            }
+
+    for sys_key in SYSTEM_SECURE_APPS:
+        if sys_key in lowered:
+            return {
+                "category": "system",
+                "display_name": display_name,
+                "bundle_path": str(bundle_path) if bundle_path else None,
+                "restart_url": None,
+                "supports_restore_last_session": False,
+                "supports_incognito_check": False,
+            }
+
+    return {
+        "category": "app",
+        "display_name": display_name,
+        "bundle_path": str(bundle_path) if bundle_path else None,
+        "restart_url": None,
+        "supports_restore_last_session": False,
+        "supports_incognito_check": False,
     }
-    for browser, restart_url in chromium_restart_urls.items():
-        if browser in lowered:
-            return (
-                f"macOS SecureInput is LOCKED by {name} (PID {pid}) — a known Chromium/macOS leak "
-                "after password fields or autofill. All global hotkeys (Raycast, Alfred, CGEventTap) "
-                f"are blocked until {name} releases it. Open a new tab and visit `{restart_url}` "
-                "to restart the browser while preserving all open tabs, or switch out of the password tab."
-            )
-    if "terminal" in lowered or "iterm" in lowered:
-        return (
-            f"macOS SecureInput is LOCKED by {name} (PID {pid}). "
-            "Disable 'Secure Keyboard Entry' in the app's menu bar (or close the active password prompt) "
-            "to restore global hotkeys."
+
+
+def _escape_applescript_string(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _probe_chromium_incognito(app_name: str) -> tuple[bool | None, str | None]:
+    """Check via AppleScript whether a Chromium browser has any Incognito windows open."""
+    if platform.system() != "Darwin" or not shutil.which("osascript"):
+        return None, "osascript is unavailable"
+    escaped = _escape_applescript_string(app_name)
+    script = f'tell application "{escaped}" to get mode of every window'
+    try:
+        proc = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
         )
-    if "loginwindow" in lowered:
+    except (subprocess.SubprocessError, OSError) as exc:
+        return None, str(exc)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        return None, detail
+    modes = [item.strip().lower() for item in proc.stdout.split(",") if item.strip()]
+    return ("incognito" in modes), None
+
+
+def _quit_app_applescript(app_name: str) -> tuple[bool, str]:
+    if platform.system() != "Darwin" or not shutil.which("osascript"):
+        return False, "osascript is unavailable"
+    escaped = _escape_applescript_string(app_name)
+    try:
+        proc = subprocess.run(
+            ["osascript", "-e", f'tell application "{escaped}" to quit'],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8,
+            check=False,
+        )
+    except (subprocess.SubprocessError, OSError) as exc:
+        return False, str(exc)
+    if proc.returncode != 0:
+        return False, (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+    return True, ""
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _relaunch_app(app_ref: str, *, extra_args: Sequence[str] = (), background: bool = True) -> None:
+    cmd = ["open"]
+    if background:
+        cmd.append("-g")
+    cmd.extend(["-a", app_ref])
+    if extra_args:
+        cmd.append("--args")
+        cmd.extend(extra_args)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"Failed to relaunch {app_ref}: {detail or f'exit {proc.returncode}'}")
+
+
+def secure_input_fix_hint(name: str, pid: int, command: str = "") -> str:
+    """Return tailored, non-destructive recovery advice for the app holding macOS SecureInput."""
+    meta = classify_secure_input_owner(name, command)
+    category = str(meta["category"])
+    display_name = str(meta["display_name"])
+
+    if category == "chromium":
+        restart_url = str(meta["restart_url"] or "chrome://restart")
         return (
-            f"macOS SecureInput is LOCKED by {name} (PID {pid}). "
+            f"macOS SecureInput is LOCKED by {display_name} (PID {pid}) — a known Chromium/macOS leak "
+            "after password fields or autofill. All global hotkeys (Raycast, Alfred, CGEventTap) "
+            f"are blocked until {display_name} releases it. Run `mac-hotkey-refresh unlock` for a "
+            f"safe tab-preserving restart, or open a new tab and visit `{restart_url}`."
+        )
+    if category == "browser_manual":
+        if "safari" in display_name.lower():
+            return (
+                f"macOS SecureInput is LOCKED by {display_name} (PID {pid}). "
+                "Quit Safari cleanly (Cmd+Q) and reopen it (use History -> Reopen All Windows from Last Session "
+                "if tabs do not restore automatically)."
+            )
+        return (
+            f"macOS SecureInput is LOCKED by {display_name} (PID {pid}). "
+            "Switch away from any password field, or quit and reopen the browser cleanly "
+            "(ensure session/tab restore is enabled first)."
+        )
+    if category == "terminal":
+        return (
+            f"macOS SecureInput is LOCKED by {display_name} (PID {pid}). "
+            "Disable 'Secure Keyboard Entry' in the app's menu bar (or close the active sudo/ssh password prompt) "
+            "to restore global hotkeys without killing terminal sessions."
+        )
+    if category == "system":
+        return (
+            f"macOS SecureInput is LOCKED by {display_name} (PID {pid}). "
             "Briefly lock the screen (Control+Command+Q) and unlock it again to clear the lock."
         )
     return (
-        f"macOS SecureInput is LOCKED by {name} (PID {pid}). "
+        f"macOS SecureInput is LOCKED by {display_name} (PID {pid}). "
         "While SecureInput is active, macOS blocks ALL global hotkeys and CGEventTap listeners. "
-        f"Switch out of any password field in {name}, or quit and reopen it to release SecureInput."
+        f"Switch out of any password field in {display_name}, or run `mac-hotkey-refresh unlock --restart-app` "
+        "to gracefully restart it."
     )
+
+
+def unlock_secure_input(
+    *,
+    dry_run: bool = False,
+    allow_incognito: bool = False,
+    restart_app: bool = False,
+    quit_timeout: float = DEFAULT_BROWSER_QUIT_TIMEOUT,
+    verify_wait: float = DEFAULT_UNLOCK_VERIFY_WAIT,
+    owners_fn=get_secure_input_owners,
+    probe_incognito_fn=_probe_chromium_incognito,
+    quit_applescript_fn=_quit_app_applescript,
+    quit_sigterm_fn=lambda pid: os.kill(pid, signal.SIGTERM),
+    pid_alive_fn=_pid_is_alive,
+    relaunch_fn=_relaunch_app,
+    sleep_fn=time.sleep,
+    monotonic_fn=time.monotonic,
+) -> dict[str, object]:
+    """Safely release a stuck macOS SecureInput lock according to the owning app category."""
+    owners = list(owners_fn())
+    if not owners:
+        return {
+            "status": "already_clear",
+            "unlocked": True,
+            "dry_run": dry_run,
+            "owners": [],
+            "results": [],
+            "message": "macOS SecureInput is already clear; no action needed.",
+        }
+
+    results: list[dict[str, object]] = []
+    any_action_taken = False
+
+    for owner in owners:
+        pid = int(owner["pid"])  # type: ignore[arg-type]
+        raw_name = str(owner["name"])
+        command = str(owner.get("command") or "")
+        meta = classify_secure_input_owner(raw_name, command)
+        category = str(meta["category"])
+        display_name = str(meta["display_name"])
+        bundle_path = meta["bundle_path"]
+        app_ref = str(bundle_path or display_name)
+        hint = secure_input_fix_hint(raw_name, pid, command)
+
+        if category in ("terminal", "system", "browser_manual"):
+            reason = {
+                "terminal": "unsafe_to_kill_terminal",
+                "system": "system_lock_requires_screen_lock",
+                "browser_manual": "manual_browser_restore_recommended",
+            }[category]
+            results.append(
+                {
+                    "pid": pid,
+                    "app": display_name,
+                    "category": category,
+                    "action": "manual_required",
+                    "reason": reason,
+                    "message": hint,
+                }
+            )
+            continue
+
+        if category == "chromium":
+            has_incognito: bool | None = None
+            probe_err: str | None = None
+            if meta["supports_incognito_check"]:
+                has_incognito, probe_err = probe_incognito_fn(display_name)
+                if has_incognito is True and not allow_incognito:
+                    results.append(
+                        {
+                            "pid": pid,
+                            "app": display_name,
+                            "category": category,
+                            "action": "blocked",
+                            "reason": "incognito_windows_open",
+                            "incognito_open": True,
+                            "message": (
+                                f"{display_name} (PID {pid}) has Incognito window(s) open. "
+                                "Neither chrome://restart nor --restore-last-session restores Incognito tabs. "
+                                "Close Incognito tabs manually first, or re-run with --allow-incognito."
+                            ),
+                        }
+                    )
+                    continue
+
+            if dry_run:
+                results.append(
+                    {
+                        "pid": pid,
+                        "app": display_name,
+                        "category": category,
+                        "action": "would_restart_restore_session",
+                        "reason": "dry_run",
+                        "incognito_open": has_incognito,
+                        "probe_warning": probe_err,
+                        "message": (
+                            f"[dry-run] Would gracefully quit {display_name} (PID {pid}) via AppleEvent "
+                            "and relaunch with --restore-last-session (preserving normal tabs), "
+                            "then verify SecureInput is clear."
+                        ),
+                    }
+                )
+                continue
+
+            ok, err_detail = quit_applescript_fn(display_name)
+            if not ok:
+                restart_url = str(meta["restart_url"] or "chrome://restart")
+                results.append(
+                    {
+                        "pid": pid,
+                        "app": display_name,
+                        "category": category,
+                        "action": "manual_required",
+                        "reason": "applescript_quit_failed",
+                        "error": err_detail,
+                        "message": (
+                            f"Could not send graceful AppleEvent quit to {display_name} ({err_detail}). "
+                            f"Refused to force-kill to protect open tabs. Open a new tab and visit `{restart_url}`, "
+                            "or grant Automation permission in System Settings -> Privacy & Security -> Automation."
+                        ),
+                    }
+                )
+                continue
+
+            deadline = monotonic_fn() + quit_timeout
+            while pid_alive_fn(pid) and monotonic_fn() < deadline:
+                sleep_fn(0.25)
+            if pid_alive_fn(pid):
+                results.append(
+                    {
+                        "pid": pid,
+                        "app": display_name,
+                        "category": category,
+                        "action": "aborted",
+                        "reason": "quit_timeout",
+                        "message": (
+                            f"{display_name} (PID {pid}) did not exit within {quit_timeout:.0f}s "
+                            "(an unsaved-page prompt may be open). Aborted relaunch and refused to force-kill."
+                        ),
+                    }
+                )
+                continue
+
+            sleep_fn(0.5)
+            relaunch_fn(app_ref, extra_args=("--restore-last-session",), background=True)
+            any_action_taken = True
+            results.append(
+                {
+                    "pid": pid,
+                    "app": display_name,
+                    "category": category,
+                    "action": "restarted_restore_session",
+                    "reason": "ok",
+                    "message": (
+                        f"Gracefully restarted {display_name} (old PID {pid}) with --restore-last-session."
+                    ),
+                }
+            )
+            continue
+
+        # Regular app (password managers, chat apps, etc.)
+        if not restart_app:
+            results.append(
+                {
+                    "pid": pid,
+                    "app": display_name,
+                    "category": category,
+                    "action": "manual_required",
+                    "reason": "restart_app_opt_in_required",
+                    "message": hint,
+                }
+            )
+            continue
+
+        if dry_run:
+            results.append(
+                {
+                    "pid": pid,
+                    "app": display_name,
+                    "category": category,
+                    "action": "would_restart_app",
+                    "reason": "dry_run",
+                    "message": f"[dry-run] Would gracefully quit and relaunch {display_name} (PID {pid}).",
+                }
+            )
+            continue
+
+        ok, _ = quit_applescript_fn(display_name)
+        if not ok:
+            try:
+                quit_sigterm_fn(pid)
+            except ProcessLookupError:
+                pass
+        deadline = monotonic_fn() + quit_timeout
+        while pid_alive_fn(pid) and monotonic_fn() < deadline:
+            sleep_fn(0.25)
+        if pid_alive_fn(pid):
+            results.append(
+                {
+                    "pid": pid,
+                    "app": display_name,
+                    "category": category,
+                    "action": "aborted",
+                    "reason": "quit_timeout",
+                    "message": (
+                        f"{display_name} (PID {pid}) did not exit within {quit_timeout:.0f}s; aborted relaunch."
+                    ),
+                }
+            )
+            continue
+
+        sleep_fn(0.5)
+        relaunch_fn(app_ref, extra_args=(), background=True)
+        any_action_taken = True
+        results.append(
+            {
+                "pid": pid,
+                "app": display_name,
+                "category": category,
+                "action": "restarted_app",
+                "reason": "ok",
+                "message": f"Gracefully restarted {display_name} (old PID {pid}).",
+            }
+        )
+
+    if dry_run:
+        return {
+            "status": "dry_run",
+            "unlocked": False,
+            "dry_run": True,
+            "owners": owners,
+            "results": results,
+            "message": "Dry-run complete; no processes were modified.",
+        }
+
+    remaining_owners = list(owners_fn())
+    if any_action_taken and remaining_owners:
+        verify_deadline = monotonic_fn() + verify_wait
+        while remaining_owners and monotonic_fn() < verify_deadline:
+            sleep_fn(0.25)
+            remaining_owners = list(owners_fn())
+
+    unlocked = not remaining_owners
+    if unlocked:
+        status = "unlocked"
+        summary = "Verified: macOS SecureInput is now clear and global hotkeys are unblocked."
+    elif any_action_taken:
+        status = "still_locked"
+        names = ", ".join(f"{o['name']} (PID {o['pid']})" for o in remaining_owners)
+        summary = f"Action ran, but macOS SecureInput is still locked by: {names}."
+    else:
+        status = "manual_required"
+        summary = "Manual step required (or opt-in flag needed) to clear macOS SecureInput safely."
+
+    return {
+        "status": status,
+        "unlocked": unlocked,
+        "dry_run": False,
+        "owners": owners,
+        "remaining_owners": remaining_owners,
+        "results": results,
+        "message": summary,
+    }
 
 
 def run_doctor(
@@ -855,7 +1326,13 @@ def run_doctor(
     hints: list[str] = []
     if owners:
         for owner in owners:
-            hints.append(secure_input_fix_hint(str(owner["name"]), int(owner["pid"])))  # type: ignore[arg-type]
+            hints.append(
+                secure_input_fix_hint(
+                    str(owner["name"]),
+                    int(owner["pid"]),  # type: ignore[arg-type]
+                    str(owner.get("command") or ""),
+                )
+            )
     for app in checked_apps:
         if "error" in app:
             hints.append(f"Target app {app['query']!r} could not be resolved: {app['error']}")
@@ -997,6 +1474,29 @@ def build_parser() -> argparse.ArgumentParser:
     doc_p.add_argument("--no-launchctl", action="store_true", help="Skip launchctl print check")
     doc_p.add_argument("--json", action="store_true", help="Emit JSON output")
 
+    unlock_p = sub.add_parser(
+        "unlock",
+        help="Safely release a stuck macOS SecureInput lock (e.g. Chrome tab-preserving restart)",
+    )
+    unlock_p.add_argument("--dry-run", action="store_true", help="Preview recovery plan without touching any process")
+    unlock_p.add_argument(
+        "--allow-incognito",
+        action="store_true",
+        help="Allow restarting Chromium even when Incognito windows are open (Incognito tabs will not restore)",
+    )
+    unlock_p.add_argument(
+        "--restart-app",
+        action="store_true",
+        help="Allow gracefully restarting non-browser/non-terminal apps holding SecureInput (e.g. 1Password)",
+    )
+    unlock_p.add_argument(
+        "--quit-timeout",
+        type=float,
+        default=DEFAULT_BROWSER_QUIT_TIMEOUT,
+        help=f"Seconds to wait for graceful app exit before aborting (default: {DEFAULT_BROWSER_QUIT_TIMEOUT:.0f})",
+    )
+    unlock_p.add_argument("--json", action="store_true", help="Emit JSON output")
+
     return parser
 
 
@@ -1008,6 +1508,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "run":
             idle = get_system_idle_seconds()
+            secure_owners = get_secure_input_owners()
             results = []
             any_failed = False
             stamp = datetime.now().astimezone().isoformat(timespec="seconds")
@@ -1026,10 +1527,28 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if res["action"] == "failed":
                     any_failed = True
             if args.json:
-                print(json.dumps({"timestamp": stamp, "results": results}, ensure_ascii=False, indent=2))
+                print(
+                    json.dumps(
+                        {
+                            "timestamp": stamp,
+                            "secure_input_active": bool(secure_owners),
+                            "secure_input_owners": secure_owners,
+                            "results": results,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
             else:
                 for res in results:
                     print(f"[{stamp}] {res['action'].upper()}: {res['message']}")
+                if secure_owners:
+                    owner_desc = ", ".join(f"{o['name']} (PID {o['pid']})" for o in secure_owners)
+                    print(
+                        f"[{stamp}] WARN: macOS SecureInput is currently LOCKED by {owner_desc}. "
+                        "Refreshing menu bar apps alone will not restore hotkeys until SecureInput is cleared. "
+                        "Run `mac-hotkey-refresh unlock` (or `doctor`) to fix it safely."
+                    )
             return 1 if any_failed else 0
 
         if args.command == "install":
@@ -1159,6 +1678,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print("")
                     print("No hotkey blockers detected.")
             return 1 if info["secure_input_active"] else 0
+
+        if args.command == "unlock":
+            info = unlock_secure_input(
+                dry_run=args.dry_run,
+                allow_incognito=args.allow_incognito,
+                restart_app=args.restart_app,
+                quit_timeout=args.quit_timeout,
+            )
+            if args.json:
+                print(json.dumps(info, ensure_ascii=False, indent=2))
+            else:
+                for item in info["results"]:  # type: ignore[union-attr]
+                    print(f"[{str(item['action']).upper()}] {item['app']} (PID {item['pid']}): {item['message']}")
+                print(info["message"])
+            return 0 if (info["unlocked"] or args.dry_run) else 1
 
         parser.error(f"Unknown command: {args.command}")
     except (ValueError, RuntimeError, OSError) as exc:
